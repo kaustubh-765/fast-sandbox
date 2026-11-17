@@ -10,9 +10,12 @@ package firecracker
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -156,7 +159,7 @@ func (d *Driver) createFullSnapshot(ctx context.Context, input *runtimecontract.
 
 	dumpErr := d.dumpRunningSandbox(ctx, &plan)
 	if dumpErr != nil {
-		_ = os.RemoveAll(plan.staging)
+		plan.discardStaging()
 		return nil, dumpErr
 	}
 	klog.InfoS("firecracker sandbox dumped",
@@ -182,37 +185,38 @@ func (d *Driver) createFullSnapshot(ctx context.Context, input *runtimecontract.
 	//     boundary.
 	if kind == fastletapi.SnapshotKindCheckpoint {
 		if err := d.stageCheckpointVault(ctx, input.SandboxID, plan.staging); err != nil {
-			_ = os.RemoveAll(plan.staging)
+			plan.discardStaging()
 			return nil, err
 		}
 		if err := d.stageCheckpointPolicy(ctx, input.SandboxID, plan.staging); err != nil {
-			_ = os.RemoveAll(plan.staging)
+			plan.discardStaging()
 			return nil, err
 		}
 	} else if err := d.stageTemplateState(ctx, input.SandboxID, plan.staging); err != nil {
-		_ = os.RemoveAll(plan.staging)
+		plan.discardStaging()
 		return nil, err
 	}
 
-	sizeBytes, err := assembleSnapshotManifest(plan.stateRoot, d.ociRoot(), plan.staging, plan.sandboxDir, kind)
+	assembleStarted := time.Now()
+	sizeBytes, err := d.assemblePlanManifest(&plan, kind)
 	if err != nil {
-		_ = os.RemoveAll(plan.staging)
+		plan.discardStaging()
 		return nil, err
 	}
 	klog.InfoS("firecracker checkpoint manifest assembled",
 		"sandboxID", plan.sandboxID, "snapshotId", plan.snapshotID, "kind", kind,
-		"sizeBytes", sizeBytes, "staging", plan.staging)
+		"sizeBytes", sizeBytes, "staging", plan.staging, "assemble", time.Since(assembleStarted).String())
 
 	if ociSnapshot {
 		return d.publishOCISnapshot(ctx, plan, sizeBytes, kind, input.OnPublishing)
 	}
 	client, err := d.agentClientOrNil()
 	if err != nil {
-		_ = os.RemoveAll(plan.staging)
+		plan.discardStaging()
 		return nil, err
 	}
 	if client == nil {
-		_ = os.RemoveAll(plan.staging)
+		plan.discardStaging()
 		return nil, fmt.Errorf("%w: live snapshots require the firecracker runtime-agent for artifact publication", ErrInvalidConfig)
 	}
 	// The pause window is closed and the staged set is complete: report
@@ -224,7 +228,7 @@ func (d *Driver) createFullSnapshot(ctx context.Context, input *runtimecontract.
 	publishStarted := time.Now()
 	outcome, publishErr := client.PublishImage(ctx, "snapshot-"+plan.snapshotID, publishKind(kind), input.TemplateName, plan.staging)
 	if publishErr != nil {
-		_ = os.RemoveAll(plan.staging)
+		plan.discardStaging()
 		return nil, fmt.Errorf("publish snapshot artifacts: %w", publishErr)
 	}
 	result := &runtimecontract.SnapshotResult{
@@ -253,6 +257,14 @@ func (d *Driver) createFullSnapshot(ctx context.Context, input *runtimecontract.
 		"sandboxID", plan.sandboxID, "snapshotId", plan.snapshotID, "kind", kind, "templateName", input.TemplateName,
 		"manifestRef", outcome.ManifestRef, "sizeBytes", sizeBytes, "publish", time.Since(publishStarted).String())
 	return result, nil
+}
+
+// assemblePlanManifest writes the snapshot manifest of the staged set,
+// reusing the digests computed while the set was staged and hashing the
+// remaining files in parallel.
+func (d *Driver) assemblePlanManifest(plan *dumpPlan, kind fastletapi.SnapshotKind) (int64, error) {
+	plan.awaitRootfsHash()
+	return assembleSnapshotManifestWith(plan.stateRoot, d.ociRoot(), plan.staging, plan.sandboxDir, kind, plan.knownSums, true)
 }
 
 // commitCheckpointCache moves a published checkpoint artifact set from its
@@ -483,6 +495,67 @@ type dumpPlan struct {
 	pauseAPI    time.Duration
 	dumpAPI     time.Duration
 	resumeAPI   time.Duration
+	// knownSums carries staged-file digests computed while the dump was
+	// relocated (path -> sha256), so the manifest assembly skips re-reading
+	// those files.
+	knownSums map[string]string
+	// rootfsHash delivers the digest of the reflinked staged rootfs, hashed
+	// in the background from the clone on, so the hash runs during the
+	// pause/dump/relocation instead of after them.
+	rootfsHash chan stagedDigest
+}
+
+// stagedDigest is the outcome of one background staged-file hash.
+type stagedDigest struct {
+	path, sum string
+	err       error
+}
+
+// cloneRootfs clones the instance rootfs into the staging directory (a
+// variable so tests can stand in for a reflink-capable filesystem).
+var cloneRootfs = reflinkOnly
+
+// hashStagedRootfs hashes the staged rootfs (a variable so tests can
+// observe the background hash).
+var hashStagedRootfs = artifacts.SHA256File
+
+// startRootfsHash hashes the staged rootfs in the background. Only for a
+// reflink clone: it is immutable from the clone on (guest writes COW into the
+// instance's own extents), so hashing it concurrently with the pause window
+// is safe.
+func (p *dumpPlan) startRootfsHash(path string) {
+	p.rootfsHash = make(chan stagedDigest, 1)
+	go func(out chan<- stagedDigest) {
+		sum, err := hashStagedRootfs(path)
+		out <- stagedDigest{path: path, sum: sum, err: err}
+	}(p.rootfsHash)
+}
+
+// discardStaging drops the staged set of a failed snapshot, after the
+// background rootfs hash (which reads from it) has finished.
+func (p *dumpPlan) discardStaging() {
+	p.awaitRootfsHash()
+	_ = os.RemoveAll(p.staging)
+}
+
+// awaitRootfsHash waits for the background rootfs hash (if any) and records
+// it in knownSums. A failed hash is dropped: the manifest assembly then
+// hashes the file itself. Every path that discards the staging directory
+// calls it first, so no hash outlives its snapshot.
+func (p *dumpPlan) awaitRootfsHash() {
+	if p.rootfsHash == nil {
+		return
+	}
+	result := <-p.rootfsHash
+	p.rootfsHash = nil
+	if result.err != nil {
+		klog.InfoS("background rootfs hash failed; the manifest assembly hashes it", "path", result.path, "err", result.err)
+		return
+	}
+	if p.knownSums == nil {
+		p.knownSums = map[string]string{}
+	}
+	p.knownSums[result.path] = result.sum
 }
 
 // jailRoot returns the jail root of the plan's Sandbox (jailer mode only).
@@ -656,11 +729,14 @@ func (d *Driver) dumpRunningSandbox(ctx context.Context, plan *dumpPlan) error {
 	rootfsCloned := false
 	reflinkStarted := time.Now()
 	if !ociRoot {
-		if err := reflinkOnly(rootfs, stagedRootfs); err == nil {
+		if err := cloneRootfs(rootfs, stagedRootfs); err == nil {
 			rootfsCloned = true
 		}
 	}
 	plan.rootfsClone = time.Since(reflinkStarted)
+	if rootfsCloned {
+		plan.startRootfsHash(stagedRootfs)
+	}
 
 	client := d.newClient(state.APIAddress)
 	defer client.Close()
@@ -1196,9 +1272,16 @@ type snapshotManifestEntries struct {
 	RootfsSize, SizeBytes int64
 	Cache                 map[string]string
 	Names                 []string
+	// HashedNames are the staged files with a whole-file sha256 (all but the
+	// native artifacts of an OCI source); SHA256SUMS lists them.
+	HashedNames []string
 }
 
-func collectSnapshotManifestEntries(staging string, isOCI bool) (snapshotManifestEntries, error) {
+// collectSnapshotManifestEntries describes the staged files of a snapshot
+// set. With parallel, known digests (path -> sha256) are reused and the
+// remaining files are hashed concurrently before the entries are built;
+// otherwise each file is hashed in turn as it is described.
+func collectSnapshotManifestEntries(staging string, isOCI bool, known map[string]string, parallel bool) (snapshotManifestEntries, error) {
 	bundleFiles, err := stagedBundleFiles(staging)
 	if err != nil {
 		return snapshotManifestEntries{}, err
@@ -1207,12 +1290,35 @@ func collectSnapshotManifestEntries(staging string, isOCI bool) (snapshotManifes
 	if isOCI {
 		bundleFiles = bundleFiles[1:]
 	}
+	// sizeOnly: native artifacts recorded by size alone. An OCI source keeps
+	// no native file entries (only their sizes count), so only its small
+	// state files (vault, policy) are hashed.
+	sizeOnly := func(name string) bool {
+		return isOCI && name != vaultBundleName && name != policyBundleName
+	}
+	hashed := make([]string, 0, len(bundleFiles))
+	for _, name := range bundleFiles {
+		if !sizeOnly(name) {
+			hashed = append(hashed, name)
+		}
+	}
 	files, stateFiles := map[string]artifacts.ManifestFile{}, map[string]artifacts.ManifestFile{}
 	var sizeBytes, rootfsSize int64
 	cache := map[string]string{}
+	if parallel {
+		if cache, err = hashStagedFiles(staging, hashed, known); err != nil {
+			return snapshotManifestEntries{}, err
+		}
+	}
 	for _, name := range bundleFiles {
-		file, err := artifacts.FileEntry(filepath.Join(staging, name), cache)
-		if err != nil {
+		var file artifacts.ManifestFile
+		if sizeOnly(name) {
+			info, statErr := os.Stat(filepath.Join(staging, name))
+			if statErr != nil {
+				return snapshotManifestEntries{}, statErr
+			}
+			file = artifacts.ManifestFile{SizeBytes: info.Size()}
+		} else if file, err = artifacts.FileEntry(filepath.Join(staging, name), cache); err != nil {
 			return snapshotManifestEntries{}, err
 		}
 		sizeBytes += file.SizeBytes
@@ -1236,10 +1342,13 @@ func collectSnapshotManifestEntries(staging string, isOCI bool) (snapshotManifes
 		rootfsSize = upper.VirtualSizeBytes
 		sizeBytes += rootfsSize
 	}
-	return snapshotManifestEntries{Files: files, StateFiles: stateFiles, RootfsSize: rootfsSize, SizeBytes: sizeBytes, Cache: cache, Names: bundleFiles}, nil
+	return snapshotManifestEntries{Files: files, StateFiles: stateFiles, RootfsSize: rootfsSize, SizeBytes: sizeBytes, Cache: cache, Names: bundleFiles, HashedNames: hashed}, nil
 }
 
-func assembleSnapshotManifest(stateRoot, ociRoot, staging, sandboxDir string, kind fastletapi.SnapshotKind) (int64, error) {
+// assembleSnapshotManifestWith writes the manifest and SHA256SUMS of a staged
+// snapshot set. With parallel, see collectSnapshotManifestEntries: the set's
+// wall time is its largest file, not the sum of all of them.
+func assembleSnapshotManifestWith(stateRoot, ociRoot, staging, sandboxDir string, kind fastletapi.SnapshotKind, known map[string]string, parallel bool) (int64, error) {
 	state, err := loadState(sandboxDir)
 	if err != nil {
 		return 0, err
@@ -1249,7 +1358,7 @@ func assembleSnapshotManifest(stateRoot, ociRoot, staging, sandboxDir string, ki
 		return 0, err
 	}
 	isOCI := strings.HasPrefix(sourceRef, ocitemplate.Prefix)
-	entries, err := collectSnapshotManifestEntries(staging, isOCI)
+	entries, err := collectSnapshotManifestEntries(staging, isOCI, known, parallel)
 	if err != nil {
 		return 0, err
 	}
@@ -1315,7 +1424,7 @@ func assembleSnapshotManifest(stateRoot, ociRoot, staging, sandboxDir string, ki
 		}
 	}
 	if !isOCI {
-		if err = artifacts.WriteSHA256SUMS(staging, entries.Names, entries.Cache); err != nil {
+		if err = artifacts.WriteSHA256SUMS(staging, entries.HashedNames, entries.Cache); err != nil {
 			return 0, err
 		}
 	}
@@ -1334,8 +1443,222 @@ func assembleSnapshotManifest(stateRoot, ociRoot, staging, sandboxDir string, ki
 
 // relocateSpilled is the post-resume relocation of one spilled dump file
 // (a variable so tests can observe it).
-var relocateSpilled = func(_ *dumpPlan, source, target string) error {
-	return copyFile(source, target)
+var relocateSpilled = relocateSpilledFile
+
+// relocateSpilledFile copies one spilled dump file into the staging
+// directory. The copy hashes as it goes (the bytes are read from tmpfs
+// anyway) and leaves all-zero blocks as holes, so the manifest assembly does
+// not re-read guest memory.
+func relocateSpilledFile(plan *dumpPlan, source, target string) error {
+	sum, err := copyFileSparseHashed(source, target)
+	if err != nil {
+		return err
+	}
+	if plan.knownSums == nil {
+		plan.knownSums = map[string]string{}
+	}
+	plan.knownSums[target] = sum
+	return nil
+}
+
+// hashStagedFiles returns the checksum cache of the named staged files
+// (path -> sha256): known digests are taken as-is, the rest are hashed
+// concurrently.
+func hashStagedFiles(staging string, names []string, known map[string]string) (map[string]string, error) {
+	cache := map[string]string{}
+	var (
+		mu       sync.Mutex
+		wg       sync.WaitGroup
+		firstErr error
+	)
+	for _, name := range names {
+		path := filepath.Join(staging, name)
+		if sum, ok := known[path]; ok {
+			// Hashes started earlier in this loop write the cache already.
+			mu.Lock()
+			cache[path] = sum
+			mu.Unlock()
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			sum, err := artifacts.SHA256File(path)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("checksum %s: %w", name, err)
+				}
+				return
+			}
+			cache[path] = sum
+		}()
+	}
+	wg.Wait()
+	return cache, firstErr
+}
+
+// sparseCopyBlockSize is the read unit of copyFileSparseHashed, and
+// sparseCopySlots how many blocks are in flight between the reader, the
+// hasher and the writer.
+const (
+	sparseCopyBlockSize = 4 << 20
+	sparseCopySlots     = 4
+	sparseZeroGranule   = 64 << 10
+)
+
+// copyFileSparseHashed copies source to target and returns the sha256 of the
+// content. All-zero 64 KiB granules are left as holes, so the target is
+// sparse while its logical content (and digest) is unchanged. Reading,
+// hashing and writing run concurrently over a small ring of blocks: on hosts
+// without SHA extensions hashing dominates, and the copy then costs about the
+// hash alone instead of hash plus write.
+func copyFileSparseHashed(source, target string) (string, error) {
+	return copyFileSparseWith(source, target, true)
+}
+
+// copyFileSparseWith copies sparse and, with hash, returns the content sha256.
+func copyFileSparseWith(source, target string, hash bool) (string, error) { //nolint:gocognit // one read/hash/write pipeline; splitting it scatters the ordering invariants
+	input, err := os.Open(source)
+	if err != nil {
+		return "", err
+	}
+	defer input.Close()
+	output, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o640)
+	if err != nil {
+		return "", err
+	}
+
+	type block struct {
+		data   []byte
+		offset int64
+		users  sync.WaitGroup
+	}
+	free := make(chan []byte, sparseCopySlots)
+	for range sparseCopySlots {
+		free <- make([]byte, sparseCopyBlockSize)
+	}
+	hashQueue := make(chan *block, sparseCopySlots)
+	writeQueue := make(chan *block, sparseCopySlots)
+	recycleQueue := make(chan *block, sparseCopySlots)
+	stop := make(chan struct{})
+	var (
+		failOnce sync.Once
+		failure  error
+	)
+	fail := func(err error) {
+		failOnce.Do(func() {
+			failure = err
+			close(stop)
+		})
+	}
+
+	digest := sha256.New()
+	var workers sync.WaitGroup
+	workers.Add(3)
+	go func() { // hasher: strictly in order, so the digest equals a serial hash
+		defer workers.Done()
+		for current := range hashQueue {
+			if hash {
+				_, _ = digest.Write(current.data)
+			}
+			current.users.Done()
+		}
+	}()
+	go func() { // writer: one pwrite per run of non-zero granules
+		defer workers.Done()
+		for current := range writeQueue {
+			if err := writeNonZeroRuns(output, current.data, current.offset); err != nil {
+				fail(err)
+			}
+			current.users.Done()
+		}
+	}()
+	go func() { // recycler: a buffer is reused only after both consumers are done
+		defer workers.Done()
+		for current := range recycleQueue {
+			current.users.Wait()
+			free <- current.data[:cap(current.data)]
+		}
+	}()
+
+	var size int64
+	func() {
+		defer func() {
+			close(hashQueue)
+			close(writeQueue)
+			close(recycleQueue)
+		}()
+		for {
+			var buffer []byte
+			select {
+			case buffer = <-free:
+			case <-stop:
+				return
+			}
+			n, readErr := io.ReadFull(input, buffer)
+			if n > 0 {
+				current := &block{data: buffer[:n], offset: size}
+				current.users.Add(2)
+				hashQueue <- current
+				writeQueue <- current
+				recycleQueue <- current
+				size += int64(n)
+			}
+			if errors.Is(readErr, io.EOF) || errors.Is(readErr, io.ErrUnexpectedEOF) {
+				return
+			}
+			if readErr != nil {
+				fail(readErr)
+				return
+			}
+		}
+	}()
+	workers.Wait()
+	if failure != nil {
+		_ = output.Close()
+		return "", failure
+	}
+	// A trailing hole has no write behind it: set the logical size.
+	if err := output.Truncate(size); err != nil {
+		_ = output.Close()
+		return "", err
+	}
+	if err := output.Close(); err != nil {
+		return "", err
+	}
+	if !hash {
+		return "", nil
+	}
+	return hex.EncodeToString(digest.Sum(nil)), nil
+}
+
+// writeNonZeroRuns writes data at offset, skipping all-zero granules and
+// merging consecutive non-zero granules into a single write.
+func writeNonZeroRuns(output *os.File, data []byte, offset int64) error {
+	runStart := -1
+	flush := func(end int) error {
+		if runStart < 0 {
+			return nil
+		}
+		_, err := output.WriteAt(data[runStart:end], offset+int64(runStart))
+		runStart = -1
+		return err
+	}
+	for start := 0; start < len(data); start += sparseZeroGranule {
+		end := min(start+sparseZeroGranule, len(data))
+		if artifacts.IsZero(data[start:end]) {
+			if err := flush(start); err != nil {
+				return err
+			}
+			continue
+		}
+		if runStart < 0 {
+			runStart = start
+		}
+	}
+	return flush(len(data))
 }
 
 func readSourceManifest(stateRoot, ociRoot, image, sandboxID string) ([]byte, error) {
