@@ -33,8 +33,8 @@ const (
 	FinalizerName           = assignment.CleanupFinalizer
 	DefaultRequeueInterval  = 5 * time.Second
 	ReadyRequeueInterval    = 30 * time.Second
-	DeletionPollInterval    = time.Second
-	ObservationPollInterval = time.Second
+	DeletionPollInterval    = 200 * time.Millisecond
+	ObservationPollInterval = 200 * time.Millisecond
 	// SandboxPlacementAffinityManifestRefIndex indexes Sandboxes carrying a
 	// bootstrap AnnotationPlacementAffinity by their source manifestRef so
 	// SandboxSnapshot Succeeded events immediately enqueue them to release
