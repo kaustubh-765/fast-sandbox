@@ -213,6 +213,20 @@ type publishStats struct {
 	dataChunks    int64
 	reusedChunks  int64
 	uploadedBytes int64
+	// refreshedChunks counts reused chunks rewritten to a fresh store age.
+	refreshedChunks int64
+	// firstReuse is refreshClock() in UnixNano at the first reuse decision
+	// (0: none); the chunk index must be bound within chunkPublishWindow.
+	firstReuse int64
+}
+
+// reuseDeadline is when this publish must have bound its chunk index, or
+// the zero time if it reused no chunk.
+func (s *publishStats) reuseDeadline() time.Time {
+	if first := atomic.LoadInt64(&s.firstReuse); first != 0 {
+		return time.Unix(0, first).Add(chunkPublishWindow)
+	}
+	return time.Time{}
 }
 
 // publishChunks uploads the non-zero chunks of the named staged files and
@@ -277,20 +291,24 @@ func (c *Client) publishChunks(ctx context.Context, dir string, names []string) 
 		}
 		digest := sha256.Sum256(block)
 		sum := hex.EncodeToString(digest[:])
-		storedSize, reused, err := c.storeChunk(ctx, sum, encoding, block)
+		stored, err := c.storeChunk(ctx, sum, encoding, block)
 		if err != nil {
 			return err
 		}
 		atomic.AddInt64(&stats.dataChunks, 1)
-		if reused {
+		if stored.reused {
 			atomic.AddInt64(&stats.reusedChunks, 1)
+			atomic.CompareAndSwapInt64(&stats.firstReuse, 0, refreshClock().UnixNano())
 		} else {
-			atomic.AddInt64(&stats.uploadedBytes, storedSize)
+			atomic.AddInt64(&stats.uploadedBytes, stored.size)
+		}
+		if stored.refreshed {
+			atomic.AddInt64(&stats.refreshedChunks, 1)
 		}
 		mu.Lock()
 		file := index.Files[job.file]
 		file.Chunks = append(file.Chunks, artifacts.Chunk{
-			Offset: job.offset, Length: job.length, SHA256: sum, Encoding: encoding, StoredSize: storedSize,
+			Offset: job.offset, Length: job.length, SHA256: sum, Encoding: stored.encoding, StoredSize: stored.size,
 		})
 		index.Files[job.file] = file
 		mu.Unlock()
@@ -299,19 +317,73 @@ func (c *Client) publishChunks(ctx context.Context, dir string, names []string) 
 	return index, stats, err
 }
 
-// storeChunk makes the chunk object present in the store and returns its
-// stored size and whether an existing object was reused.
-func (c *Client) storeChunk(ctx context.Context, sum, encoding string, block []byte) (int64, bool, error) {
+// Publisher refresh (FSEP-0004, store GC safety). A store GC deletes chunks
+// no set references once they are older than its grace period G. A publish
+// that reuses an existing chunk therefore only trusts one written (or
+// refreshed) less than chunkRefreshAge ago, in store time, and rewrites an
+// older one onto itself first; and it must bind its chunk index within
+// chunkPublishWindow of its first reuse. Every chunk a new set binds is then
+// younger than chunkRefreshAge + chunkPublishWindow (2 days) < G (7 days)
+// when the set becomes a GC root.
+var (
+	chunkRefreshAge    = 24 * time.Hour
+	chunkPublishWindow = 24 * time.Hour
+	// refreshClock is the agent-side clock for remembered chunk ages and
+	// the publish window; factored for tests.
+	refreshClock = time.Now
+)
+
+// ChunkRefreshAge is R: the store age past which a reused chunk is refreshed.
+func ChunkRefreshAge() time.Duration { return chunkRefreshAge }
+
+// ChunkPublishWindow is P_max: the longest a publish may take from its first
+// chunk reuse to binding its chunk index.
+func ChunkPublishWindow() time.Duration { return chunkPublishWindow }
+
+// knownChunk is a chunk this client saw in the store: its stored size and its
+// store age when seen. It is trusted only while that age, advanced by the
+// time elapsed since, stays below chunkRefreshAge.
+type knownChunk struct {
+	size int64
+	age  time.Duration
+	seen time.Time
+}
+
+func (c *Client) freshKnownChunk(key string) (int64, bool) {
+	value, ok := c.knownChunks.Load(key)
+	if !ok {
+		return 0, false
+	}
+	known := value.(knownChunk) //nolint:forcetypeassert // the map only holds knownChunk
+	if known.age+refreshClock().Sub(known.seen) >= chunkRefreshAge {
+		c.knownChunks.Delete(key)
+		return 0, false
+	}
+	return known.size, true
+}
+
+func (c *Client) rememberChunk(key string, size int64, age time.Duration) {
+	c.knownChunks.Store(key, knownChunk{size: size, age: age, seen: refreshClock()})
+}
+
+// storedChunk is the outcome of making one chunk present in the store.
+type storedChunk struct {
+	size int64
+	// encoding is the encoding actually stored: a zstd chunk that could
+	// not be refreshed in place falls back to its raw key.
+	encoding  string
+	reused    bool
+	refreshed bool
+}
+
+// storeChunk makes the chunk object present in the store and reports how.
+func (c *Client) storeChunk(ctx context.Context, sum, encoding string, block []byte) (storedChunk, error) {
 	key := artifacts.ChunkObjectKey(sum, encoding)
-	if size, ok := c.knownChunks.Load(key); ok {
-		return size.(int64), true, nil //nolint:forcetypeassert // the map only holds int64
+	if size, ok := c.freshKnownChunk(key); ok {
+		return storedChunk{size: size, encoding: encoding, reused: true}, nil
 	}
 	// Identical chunks inside one set (or concurrent publishes) race to the
 	// same key: one worker uploads, the others share its outcome.
-	type stored struct {
-		size   int64
-		reused bool
-	}
 	// singleflight reports shared=true to the caller that ran the function
 	// as well as to its waiters, so it cannot tell who uploaded. Do runs fn
 	// on the calling goroutine: executed marks the one caller whose outcome
@@ -319,34 +391,35 @@ func (c *Client) storeChunk(ctx context.Context, sum, encoding string, block []b
 	executed := false
 	outcome, err, _ := c.chunkFlight.Do(key, func() (any, error) {
 		executed = true
-		size, reused, err := c.storeChunkOnce(ctx, key, sum, encoding, block)
-		return stored{size: size, reused: reused}, err
+		return c.storeChunkOnce(ctx, sum, encoding, block)
 	})
 	if err != nil {
-		return 0, false, err
+		return storedChunk{}, err
 	}
-	result := outcome.(stored) //nolint:forcetypeassert // the flight only returns stored
-	return result.size, result.reused || !executed, nil
+	result := outcome.(storedChunk) //nolint:forcetypeassert // the flight only returns storedChunk
+	if !executed {
+		result.reused, result.refreshed = true, false
+	}
+	return result, nil
 }
 
-func (c *Client) storeChunkOnce(ctx context.Context, key, sum, encoding string, block []byte) (int64, bool, error) {
-	if size, ok := c.knownChunks.Load(key); ok {
-		return size.(int64), true, nil //nolint:forcetypeassert // the map only holds int64
+func (c *Client) storeChunkOnce(ctx context.Context, sum, encoding string, block []byte) (storedChunk, error) {
+	key := artifacts.ChunkObjectKey(sum, encoding)
+	if size, ok := c.freshKnownChunk(key); ok {
+		return storedChunk{size: size, encoding: encoding, reused: true}, nil
 	}
-	type head struct {
-		size int64
-		ok   bool
-	}
-	found, err := withChunkAttempts(ctx, "HEAD "+key, func(ctx context.Context) (head, error) {
-		size, ok, err := c.s3.size(ctx, key)
-		return head{size: size, ok: ok}, err
+	found, err := withChunkAttempts(ctx, "HEAD "+key, func(ctx context.Context) (objectInfo, error) {
+		return c.s3.head(ctx, key)
 	})
 	if err != nil {
-		return 0, false, fmt.Errorf("check chunk %s: %w", key, err)
+		return storedChunk{}, fmt.Errorf("check chunk %s: %w", key, err)
 	}
-	if found.ok {
-		c.knownChunks.Store(key, found.size)
-		return found.size, true, nil
+	if found.exists && found.age >= 0 && found.age < chunkRefreshAge {
+		c.rememberChunk(key, found.size, found.age)
+		return storedChunk{size: found.size, encoding: encoding, reused: true}, nil
+	}
+	if found.exists {
+		return c.refreshChunk(ctx, sum, encoding, block, found.size)
 	}
 	// A raw chunk is uploaded as exactly the bytes its sha256 names, so that
 	// digest doubles as the signed payload hash; an encoded payload is
@@ -357,10 +430,50 @@ func (c *Client) storeChunkOnce(ctx context.Context, key, sum, encoding string, 
 		payloadSHA256 = sha256Hex(payload)
 	}
 	if err := c.s3.putBytesWithSHA256(ctx, key, payload, payloadSHA256); err != nil {
-		return 0, false, fmt.Errorf("upload chunk %s: %w", key, err)
+		return storedChunk{}, fmt.Errorf("upload chunk %s: %w", key, err)
 	}
-	c.knownChunks.Store(key, int64(len(payload)))
-	return int64(len(payload)), false, nil
+	c.rememberChunk(key, int64(len(payload)), 0)
+	return storedChunk{size: int64(len(payload)), encoding: encoding}, nil
+}
+
+// refreshChunk gives an old existing chunk a fresh store age so a GC cannot
+// delete it while the set being published still binds it. The copy keeps
+// the stored bytes; where the store refuses it, the same bytes are uploaded
+// again. A zstd chunk is re-encoded for that, and if the new encoding is a
+// different length (an encoder change) it would no longer match the stored
+// size older sets recorded, so this set binds the raw key instead.
+func (c *Client) refreshChunk(ctx context.Context, sum, encoding string, block []byte, storedSize int64) (storedChunk, error) {
+	key := artifacts.ChunkObjectKey(sum, encoding)
+	refused, err := withChunkAttempts(ctx, "COPY "+key, func(ctx context.Context) (bool, error) {
+		refused, err := c.s3.copySelf(ctx, key)
+		if refused {
+			return true, nil // definitive: fall back below, no retry
+		}
+		return false, err
+	})
+	if err != nil {
+		return storedChunk{}, fmt.Errorf("refresh chunk %s: %w", key, err)
+	}
+	if !refused {
+		c.rememberChunk(key, storedSize, 0)
+		return storedChunk{size: storedSize, encoding: encoding, reused: true, refreshed: true}, nil
+	}
+	payload := block
+	if encoding == artifacts.ChunkEncodingZstd {
+		payload = chunkEncoder().EncodeAll(block, make([]byte, 0, len(block)/2))
+		if int64(len(payload)) != storedSize {
+			raw, err := c.storeChunkOnce(ctx, sum, artifacts.ChunkEncodingRaw, block)
+			if err != nil {
+				return storedChunk{}, err
+			}
+			return raw, nil
+		}
+	}
+	if err := c.s3.putBytes(ctx, key, payload); err != nil {
+		return storedChunk{}, fmt.Errorf("refresh chunk %s by upload: %w", key, err)
+	}
+	c.rememberChunk(key, storedSize, 0)
+	return storedChunk{size: storedSize, encoding: encoding, reused: true, refreshed: true}, nil
 }
 
 // bindChunkIndex rewrites the staged manifest so it binds the chunk index,
@@ -678,5 +791,5 @@ func (c *Client) fetchChunkOnce(ctx context.Context, key string, chunk artifacts
 func logPublishStats(kind, key string, stats publishStats) {
 	klog.InfoS("runtime-agent chunked publish stats", "kind", kind, "key", key,
 		"logicalBytes", stats.logicalBytes, "zeroChunks", stats.zeroChunks, "dataChunks", stats.dataChunks,
-		"reusedChunks", stats.reusedChunks, "uploadedBytes", stats.uploadedBytes)
+		"reusedChunks", stats.reusedChunks, "refreshedChunks", stats.refreshedChunks, "uploadedBytes", stats.uploadedBytes)
 }

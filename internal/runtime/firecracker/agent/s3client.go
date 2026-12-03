@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -388,47 +389,110 @@ func (c *s3Client) getOnce(ctx context.Context, urlString, key string) (io.ReadC
 	return response.Body, nil
 }
 
-// size reports whether an object exists and its size (HEAD with the read
-// credential). Only a definitive answer reports presence; anything other
-// than 200, 404 or 403 is an error, so a caller deciding to skip an upload
-// never skips on a guess.
-func (c *s3Client) size(ctx context.Context, storeKey string) (int64, bool, error) {
-	key := storeKey
-	if c.prefix != "" {
-		key = c.prefix + "/" + storeKey
-	}
+// objectInfo is what a HEAD reports about a store object.
+type objectInfo struct {
+	size   int64
+	exists bool
+	// age is the object's age in store time (Date minus Last-Modified of
+	// the same response), so client clock skew does not matter. -1 when
+	// the store did not send both headers: callers treat it as old.
+	age time.Duration
+}
+
+// head reports whether an object exists, its size and its age (HEAD with the
+// read credential). Only a definitive answer reports presence; anything
+// other than 200, 404 or 403 is an error, so a caller deciding to skip an
+// upload never skips on a guess.
+func (c *s3Client) head(ctx context.Context, storeKey string) (objectInfo, error) {
+	key := c.fullKey(storeKey)
 	urlString, err := c.objectURL(key)
 	if err != nil {
-		return 0, false, err
+		return objectInfo{}, err
 	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodHead, urlString, nil)
 	if err != nil {
-		return 0, false, err
+		return objectInfo{}, err
 	}
 	c.sign(request)
 	response, err := c.http.Do(request)
 	if err != nil {
-		return 0, false, err
+		return objectInfo{}, err
 	}
 	_, _ = io.Copy(io.Discard, response.Body)
 	_ = response.Body.Close()
 	switch response.StatusCode {
 	case http.StatusOK:
 		if response.ContentLength < 0 {
-			return 0, false, fmt.Errorf("HEAD %s: no content length", key)
+			return objectInfo{}, fmt.Errorf("HEAD %s: no content length", key)
 		}
-		return response.ContentLength, true, nil
+		return objectInfo{size: response.ContentLength, exists: true, age: storeAge(response.Header)}, nil
 	case http.StatusNotFound:
-		return 0, false, nil
+		return objectInfo{}, nil
 	case http.StatusForbidden:
 		// AWS S3 answers 403 instead of 404 for a missing key when the
 		// credential lacks s3:ListBucket. Report "absent" so the caller
 		// uploads: chunk keys are content-addressed and the PUT is
 		// idempotent, and a real permission problem fails that PUT.
-		return 0, false, nil
+		return objectInfo{}, nil
 	default:
-		return 0, false, &httpError{StatusCode: response.StatusCode}
+		return objectInfo{}, &httpError{StatusCode: response.StatusCode}
 	}
+}
+
+// storeAge is Date minus Last-Modified, or -1 if either is missing.
+func storeAge(header http.Header) time.Duration {
+	date, errDate := http.ParseTime(header.Get("Date"))
+	modified, errModified := http.ParseTime(header.Get("Last-Modified"))
+	if errDate != nil || errModified != nil {
+		return -1
+	}
+	return max(date.Sub(modified), 0)
+}
+
+// copySelf rewrites an object onto itself server-side (CopyObject with
+// MetadataDirective REPLACE), which gives it a fresh Last-Modified without
+// moving its bytes through the agent. The bytes, and with them every
+// published size, stay identical. refused reports a definitive 4xx answer
+// (the store does not allow the copy): callers fall back to re-uploading.
+// Other failures are errors and may be retried.
+func (c *s3Client) copySelf(ctx context.Context, storeKey string) (refused bool, err error) {
+	if !c.writable() {
+		return false, ErrNotWritable
+	}
+	key := c.fullKey(storeKey)
+	urlString, err := c.objectURL(key)
+	if err != nil {
+		return false, err
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPut, urlString, http.NoBody)
+	if err != nil {
+		return false, err
+	}
+	request.Header.Set("X-Amz-Copy-Source", "/"+c.bucket+"/"+(&url.URL{Path: key}).EscapedPath())
+	request.Header.Set("X-Amz-Metadata-Directive", "REPLACE")
+	c.signWrite(request, emptyPayloadHash)
+	response, err := c.putHTTP.Do(request)
+	if err != nil {
+		return false, err
+	}
+	defer response.Body.Close()
+	payload, _ := io.ReadAll(io.LimitReader(response.Body, 4096))
+	if response.StatusCode >= 400 && response.StatusCode < 500 {
+		return true, &httpError{StatusCode: response.StatusCode, Body: string(payload)}
+	}
+	// S3 can answer a failed copy with 200 and an <Error> document.
+	if response.StatusCode < 200 || response.StatusCode >= 300 || bytes.Contains(payload, []byte("<Error>")) {
+		return false, &httpError{StatusCode: response.StatusCode, Body: string(payload)}
+	}
+	return false, nil
+}
+
+// fullKey adds the store prefix to a store-relative key.
+func (c *s3Client) fullKey(storeKey string) string {
+	if c.prefix != "" {
+		return c.prefix + "/" + storeKey
+	}
+	return storeKey
 }
 
 // objectURL returns the path-style URL of a store object.
@@ -584,10 +648,21 @@ func (c *s3Client) signWrite(request *http.Request, payloadHash string) {
 	if canonicalURI == "" {
 		canonicalURI = "/"
 	}
-	canonicalHeaders := "host:" + request.URL.Host + "\n" +
-		"x-amz-content-sha256:" + payloadHash + "\n" +
-		"x-amz-date:" + amzDate + "\n"
-	signedHeaders := "host;x-amz-content-sha256;x-amz-date"
+	// Every x-amz-* header is signed (copy source and metadata directive
+	// included); plain PUTs carry only the two fixed ones.
+	names := []string{}
+	for name := range request.Header {
+		if lower := strings.ToLower(name); strings.HasPrefix(lower, "x-amz-") {
+			names = append(names, lower)
+		}
+	}
+	sort.Strings(names)
+	canonicalHeaders := "host:" + request.URL.Host + "\n"
+	signedHeaders := "host"
+	for _, name := range names {
+		canonicalHeaders += name + ":" + strings.TrimSpace(request.Header.Get(name)) + "\n"
+		signedHeaders += ";" + name
+	}
 	canonicalRequest := strings.Join([]string{
 		http.MethodPut,
 		canonicalURI,
