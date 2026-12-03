@@ -86,7 +86,7 @@ func (c *Client) PublishImage(ctx context.Context, kind, key, dir string) (Publi
 		klog.ErrorS(err, "runtime-agent publish failed", "kind", kind, "key", key, "stage", "completion", "elapsed", time.Since(started).String())
 		return PublishResult{}, err
 	}
-	manifestBytes, chunkIndex, err := c.prepareManifest(ctx, kind, key, dir, files, started)
+	manifestBytes, chunkIndex, reuseDeadline, err := c.prepareManifest(ctx, kind, key, dir, files, started)
 	if err != nil {
 		return PublishResult{}, err
 	}
@@ -107,6 +107,14 @@ func (c *Client) PublishImage(ctx context.Context, kind, key, dir string) (Publi
 	// the files and a stranded member would break the cross-node resume.
 	entries := make([]string, 0, len(files)+3)
 	if chunkIndex != nil {
+		// A set binding reused chunks must land within the publish window,
+		// or a store GC may already have judged those chunks (see
+		// chunkRefreshAge).
+		if !reuseDeadline.IsZero() && refreshClock().After(reuseDeadline) {
+			err := fmt.Errorf("publish exceeded the chunk publish window (%s since its first chunk reuse)", chunkPublishWindow)
+			klog.ErrorS(err, "runtime-agent publish failed", "kind", kind, "key", key, "stage", "chunk index", "elapsed", time.Since(started).String())
+			return PublishResult{}, err
+		}
 		if err := c.s3.putBytes(ctx, base+"/"+artifacts.ChunkIndexName, chunkIndex); err != nil {
 			klog.ErrorS(err, "runtime-agent publish failed", "kind", kind, "key", key, "file", artifacts.ChunkIndexName, "elapsed", time.Since(started).String())
 			return PublishResult{}, fmt.Errorf("publish chunk index: %w", err)
@@ -168,10 +176,10 @@ func (c *Client) PublishImage(ctx context.Context, kind, key, dir string) (Publi
 // chunked set first uploads the chunks of the native files its manifest
 // lists, then binds their index into the manifest: the manifest digest, and
 // with it the namespace, is only known after.
-func (c *Client) prepareManifest(ctx context.Context, kind, key, dir string, files []nativeFile, started time.Time) ([]byte, []byte, error) {
+func (c *Client) prepareManifest(ctx context.Context, kind, key, dir string, files []nativeFile, started time.Time) ([]byte, []byte, time.Time, error) {
 	if !c.transfer.Chunked() {
 		manifestBytes, err := bindChunkIndex(dir, nil, nil)
-		return manifestBytes, nil, err
+		return manifestBytes, nil, time.Time{}, err
 	}
 	names := make([]string, 0, len(files))
 	for _, file := range files {
@@ -185,12 +193,12 @@ func (c *Client) prepareManifest(ctx context.Context, kind, key, dir string, fil
 	}
 	if err != nil {
 		klog.ErrorS(err, "runtime-agent publish failed", "kind", kind, "key", key, "stage", "chunks", "elapsed", time.Since(started).String())
-		return nil, nil, fmt.Errorf("publish chunks: %w", err)
+		return nil, nil, time.Time{}, fmt.Errorf("publish chunks: %w", err)
 	}
 	logPublishStats(kind, key, stats)
 	indexBytes, err := artifacts.MarshalChunkIndex(index)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, time.Time{}, err
 	}
 	// Every chunked artifact gets its chunk-list digest, from the index just
 	// built: the identity under which an entry staged without a whole-file
@@ -207,9 +215,9 @@ func (c *Client) prepareManifest(ctx context.Context, kind, key, dir string, fil
 		SHA256: sha256Hex(indexBytes), SizeBytes: int64(len(indexBytes)),
 	}, lists)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, time.Time{}, err
 	}
-	return manifestBytes, indexBytes, nil
+	return manifestBytes, indexBytes, stats.reuseDeadline(), nil
 }
 
 // acceptStagedSet checks a staged set before anything is uploaded: every

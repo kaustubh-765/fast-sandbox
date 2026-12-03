@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -24,23 +25,48 @@ import (
 
 const testChunkSize = 64 << 10
 
-// fakeObjectStore is an S3-ish store serving PUT/GET/HEAD by path. Like
-// RGW, it rejects a PUT whose signed x-amz-content-sha256 does not match.
+// fakeObjectStore is an S3-ish store serving PUT/GET/HEAD/DELETE by path.
+// Like RGW, it rejects a PUT whose signed x-amz-content-sha256 does not
+// match, answers HEAD with Date and Last-Modified from its clock, copies an
+// object onto itself for a PUT with x-amz-copy-source, and keeps versions:
+// a DELETE with ?versionId= removes only that version.
 type fakeObjectStore struct {
-	mu      sync.Mutex
-	objects map[string][]byte
-	puts    []string
-	heads   int
+	mu       sync.Mutex
+	objects  map[string][]byte
+	versions map[string][]fakeVersion
+	puts     []string
+	heads    int
+	copies   []string
+	nextID   int
+	// now is the store clock (Date, Last-Modified); time.Now by default.
+	now func() time.Time
+	// refuseCopy answers every copy with 403, as a store that does not
+	// allow CopyObject.
+	refuseCopy bool
+}
+
+type fakeVersion struct {
+	id       string
+	body     []byte
+	modified time.Time
 }
 
 func newFakeObjectStore() *fakeObjectStore {
-	return &fakeObjectStore{objects: map[string][]byte{}}
+	return &fakeObjectStore{objects: map[string][]byte{}, versions: map[string][]fakeVersion{}, now: time.Now}
+}
+
+// write stores a new current version of key; the caller holds mu.
+func (s *fakeObjectStore) write(key string, body []byte) {
+	s.nextID++
+	s.versions[key] = append(s.versions[key], fakeVersion{id: strconv.Itoa(s.nextID), body: body, modified: s.now()})
+	s.objects[key] = body
 }
 
 func (s *fakeObjectStore) handle(w http.ResponseWriter, r *http.Request) {
 	key := strings.TrimPrefix(r.URL.Path, "/bucket/")
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	w.Header().Set("Date", s.now().UTC().Format(http.TimeFormat))
 	switch r.Method {
 	case http.MethodPut:
 		body, _ := io.ReadAll(r.Body)
@@ -48,9 +74,39 @@ func (s *fakeObjectStore) handle(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
-		s.objects[key] = body
+		if source := r.Header.Get("X-Amz-Copy-Source"); source != "" {
+			if s.refuseCopy {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			current, ok := s.objects[strings.TrimPrefix(source, "/bucket/")]
+			if !ok || r.Header.Get("X-Amz-Metadata-Directive") != "REPLACE" {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			s.write(key, current)
+			s.copies = append(s.copies, key)
+			_, _ = w.Write([]byte("<CopyObjectResult></CopyObjectResult>"))
+			return
+		}
+		s.write(key, body)
 		s.puts = append(s.puts, key)
 		w.WriteHeader(http.StatusOK)
+	case http.MethodDelete:
+		id := r.URL.Query().Get("versionId")
+		kept := s.versions[key][:0]
+		for _, version := range s.versions[key] {
+			if version.id != id {
+				kept = append(kept, version)
+			}
+		}
+		s.versions[key] = kept
+		if len(kept) == 0 {
+			delete(s.objects, key)
+		} else {
+			s.objects[key] = kept[len(kept)-1].body
+		}
+		w.WriteHeader(http.StatusNoContent)
 	case http.MethodGet, http.MethodHead:
 		if r.Method == http.MethodHead {
 			s.heads++
@@ -60,6 +116,9 @@ func (s *fakeObjectStore) handle(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
+		if versions := s.versions[key]; len(versions) > 0 {
+			w.Header().Set("Last-Modified", versions[len(versions)-1].modified.UTC().Format(http.TimeFormat))
+		}
 		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
 		w.WriteHeader(http.StatusOK)
 		if r.Method == http.MethodGet {
@@ -68,6 +127,23 @@ func (s *fakeObjectStore) handle(w http.ResponseWriter, r *http.Request) {
 	default:
 		w.WriteHeader(http.StatusMethodNotAllowed)
 	}
+}
+
+func (s *fakeObjectStore) copyKeys() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.copies...)
+}
+
+// currentVersion returns the version id of key's current version.
+func (s *fakeObjectStore) currentVersion(key string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	versions := s.versions[key]
+	if len(versions) == 0 {
+		return ""
+	}
+	return versions[len(versions)-1].id
 }
 
 func (s *fakeObjectStore) putKeys() []string {
@@ -91,7 +167,7 @@ func (s *fakeObjectStore) object(key string) []byte {
 func (s *fakeObjectStore) setObject(key string, body []byte) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.objects[key] = body
+	s.write(key, body)
 }
 
 // patternData returns n non-zero bytes derived from seed.
@@ -702,7 +778,7 @@ func TestChunkPutRejectsWrongDigest(t *testing.T) {
 	defer server.Close()
 	client := newTestClient(t, server, chunkedTransfer(TransferCompressionNone))
 	wrong := sha256Hex([]byte("other bytes"))
-	_, _, err := client.storeChunkOnce(context.Background(), artifacts.ChunkObjectKey(wrong, artifacts.ChunkEncodingRaw), wrong, artifacts.ChunkEncodingRaw, []byte("chunk bytes"))
+	_, err := client.storeChunkOnce(context.Background(), wrong, artifacts.ChunkEncodingRaw, []byte("chunk bytes"))
 	require.Error(t, err)
 	require.Empty(t, store.putKeys())
 }

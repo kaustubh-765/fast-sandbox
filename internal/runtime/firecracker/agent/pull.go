@@ -37,7 +37,8 @@ type Client struct {
 	// both formats.
 	transfer TransferConfig
 	// knownChunks remembers chunk keys this client saw in the store
-	// (key -> stored size), so repeat publishes skip the HEAD.
+	// (key -> knownChunk: stored size and store age), so repeat publishes
+	// skip the HEAD while the chunk is younger than chunkRefreshAge.
 	knownChunks sync.Map
 	// chunkFlight single-flights concurrent uploads of one chunk key.
 	chunkFlight singleflight.Group
