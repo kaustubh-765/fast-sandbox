@@ -103,7 +103,7 @@ func run() error {
 	// dart child (p2p.dart.addr) or an external gateway (p2p.gateway.addr)
 	// is active. Artifact bytes always fall back to direct S3 when the
 	// gateway is unreachable.
-	var pullOptions []agentpull.Option
+	pullOptions := []agentpull.Option{agentpull.WithPublishTransfer(config.Publish.transfer())}
 	var dartManager *agentdart.Manager
 	var p2pProbe func() bool
 	var gatewayProbers []*gatewayProber

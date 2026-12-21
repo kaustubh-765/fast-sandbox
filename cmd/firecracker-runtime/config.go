@@ -24,6 +24,7 @@ import (
 	"k8s.io/klog/v2"
 
 	"fast-sandbox/internal/registryconfig"
+	agentpull "fast-sandbox/internal/runtime/firecracker/agent"
 	agenthostready "fast-sandbox/internal/runtime/firecracker/agent/hostready"
 )
 
@@ -58,6 +59,33 @@ type agentConfig struct {
 	NodeReadiness agentNodeReadinessConfig `yaml:"nodeReadiness"`
 	// VolumeStore configures optional shared-filesystem volumeStore admission.
 	VolumeStore agentVolumeStoreConfig `yaml:"volumeStore"`
+	// Publish tunes the upload of published artifact sets; empty keeps one
+	// whole-file PUT at a time.
+	Publish agentPublishConfig `yaml:"publish"`
+}
+
+// agentPublishConfig tunes how a published set is uploaded. The objects,
+// their keys and the commit order are the same for every setting.
+type agentPublishConfig struct {
+	// Concurrency is how many staged files upload at once (0 or 1: one).
+	Concurrency int `yaml:"concurrency"`
+	// MultipartThresholdMiB splits a file of at least this size into a
+	// parallel S3 multipart upload (0: never).
+	MultipartThresholdMiB int64 `yaml:"multipartThresholdMiB"`
+	// MultipartPartMiB is the part size (0: 64).
+	MultipartPartMiB int64 `yaml:"multipartPartMiB"`
+	// MultipartConcurrency is how many parts of one file upload at once
+	// (0: 4).
+	MultipartConcurrency int `yaml:"multipartConcurrency"`
+}
+
+func (c agentPublishConfig) transfer() agentpull.PublishTransfer {
+	return agentpull.PublishTransfer{
+		Concurrency:             c.Concurrency,
+		MultipartThresholdBytes: c.MultipartThresholdMiB << 20,
+		MultipartPartBytes:      c.MultipartPartMiB << 20,
+		MultipartConcurrency:    c.MultipartConcurrency,
+	}
 }
 
 type agentVolumeStoreConfig struct {

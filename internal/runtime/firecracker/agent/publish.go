@@ -167,11 +167,11 @@ func (c *Client) PublishImage(ctx context.Context, kind, key, dir string) (_ Pub
 		attribute.String("fast_sandbox.artifact_digest", artifactDigest),
 		attribute.Int("fast_sandbox.file_count", len(entries)+1),
 	)
-	for _, name := range entries {
-		if err := c.putFile(ctx, dir, name, base+"/"+name); err != nil {
-			klog.FromContext(ctx).Error(err, "runtime-agent publish failed", "kind", kind, "key", key, "file", name, "elapsed", time.Since(started).String())
-			return PublishResult{}, fmt.Errorf("publish %s: %w", name, err)
-		}
+	// Artifacts and SHA256SUMS may go up concurrently; the manifest (the
+	// commit point of the namespace) follows only once all of them landed.
+	if name, err := c.putFiles(ctx, dir, base, entries); err != nil {
+		klog.FromContext(ctx).Error(err, "runtime-agent publish failed", "kind", kind, "key", key, "file", name, "elapsed", time.Since(started).String())
+		return PublishResult{}, fmt.Errorf("publish %s: %w", name, err)
 	}
 	if err := c.putFile(ctx, dir, publishManifestName, base+"/"+publishManifestName); err != nil {
 		klog.FromContext(ctx).Error(err, "runtime-agent publish failed", "kind", kind, "key", key, "file", publishManifestName, "elapsed", time.Since(started).String())
@@ -221,6 +221,9 @@ func (c *Client) putFile(ctx context.Context, dir, name, storeKey string) (resul
 		attribute.Int64("fast_sandbox.size_bytes", info.Size()),
 	)
 	defer func() { observability.End(span, resultErr) }()
+	if threshold := c.publish.MultipartThresholdBytes; threshold > 0 && info.Size() >= threshold {
+		return c.s3.putFileMultipart(ctx, storeKey, path, info.Size(), c.publish.partBytes(info.Size()), c.publish.partConcurrency())
+	}
 	return c.s3.put(ctx, storeKey, info.Size(), func() (io.ReadCloser, error) {
 		return os.Open(path)
 	})

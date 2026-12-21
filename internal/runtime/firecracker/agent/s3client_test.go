@@ -189,3 +189,23 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 func (f roundTripFunc) RoundTrip(request *http.Request) (*http.Response, error) {
 	return f(request)
 }
+
+// Without a caller-supplied client the store client pools connections for
+// parallel transfers and drops idle ones before server/NAT idle limits;
+// the GET and PUT clients share that transport.
+func TestS3ClientDefaultsToPooledStoreTransport(t *testing.T) {
+	client, err := newS3Client("s3://bucket/prefix", registryconfig.Credential{Host: "store.example.com"}, nil, "", "")
+	require.NoError(t, err)
+	transport, ok := client.http.Transport.(*http.Transport)
+	require.True(t, ok)
+	require.Equal(t, storeConnsPerHost, transport.MaxIdleConnsPerHost)
+	require.Equal(t, storeIdleConnTimeout, transport.IdleConnTimeout)
+	require.Same(t, client.http.Transport, client.putHTTP.Transport)
+	require.Equal(t, defaultS3RequestTimeout, client.http.Timeout)
+	require.Zero(t, client.putHTTP.Timeout, "streamed PUTs stay bounded by the caller's context only")
+
+	custom := &http.Client{}
+	client, err = newS3Client("s3://bucket/prefix", registryconfig.Credential{Host: "store.example.com"}, custom, "", "")
+	require.NoError(t, err)
+	require.Same(t, custom, client.http, "an explicitly configured client is used as is")
+}
