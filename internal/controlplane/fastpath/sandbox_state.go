@@ -11,6 +11,7 @@ package fastpath
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"time"
 
@@ -790,13 +791,31 @@ func (s *Server) ResumeSandbox(ctx context.Context, request *fastpathv2.ResumeSa
 	if checkpoint != nil && request.ExpectedCheckpointId != "" && request.ExpectedCheckpointId != checkpoint.CheckpointID {
 		return nil, status.Errorf(codes.Aborted, "checkpoint changed: expected %s, current %s", request.ExpectedCheckpointId, checkpoint.CheckpointID)
 	}
-	// Synchronous hard-affinity precheck for Publishing checkpoints: reject
-	// before mutating spec.state so the Sandbox stays cleanly in Publishing.
-	if checkpoint != nil &&
-		apiv1alpha2.NormalizeCheckpointPublishState(checkpoint.PublishState) == apiv1alpha2.CheckpointPublishStatePublishing &&
-		s.Orchestrator != nil {
+	// Synchronous prechecks, made before spec.state is mutated so a refused
+	// resume leaves the Sandbox exactly as it was:
+	//   - a Publishing checkpoint is hard-pinned to its producing Fastlet, so
+	//     that Fastlet must be able to take it (CheckResumeAffinity);
+	//   - any other released pause (runtime Paused) can go to any Fastlet in
+	//     its Pool, so the Pool must have room for it (resumeHasRoom).
+	// Cancelling a pause that has not been released needs no room.
+	publishing := checkpoint != nil &&
+		apiv1alpha2.NormalizeCheckpointPublishState(checkpoint.PublishState) == apiv1alpha2.CheckpointPublishStatePublishing
+	switch {
+	case publishing && s.Orchestrator != nil:
 		if err := s.Orchestrator.CheckResumeAffinity(ctx, sandbox); err != nil {
 			return nil, grpcResumeAffinityError(err)
+		}
+	case !publishing && sandbox.Status.Runtime.State == apiv1alpha2.RuntimePaused:
+		if err := s.resumeHasRoom(ctx, sandbox); err != nil {
+			// The Sandbox may have come from the RouteCache. A replay of a
+			// resume that was already accepted can still read Paused there;
+			// refusing it would break the idempotent success that
+			// patchSandboxState's authoritative read gives. Re-read before
+			// refusing.
+			if durable := s.resumeAlreadyAccepted(ctx, sandbox, request); durable != nil {
+				return &fastpathv2.ResumeSandboxResponse{Sandbox: sandboxInfoFromCRD(durable), Generation: durable.Generation}, nil
+			}
+			return nil, err
 		}
 	}
 	updated, err := s.patchSandboxState(ctx, sandbox, apiv1alpha2.SandboxStateRunning, request.RequestId, request.ExpectedGeneration, request.Sandbox.ExpectedUid)
@@ -805,6 +824,29 @@ func (s *Server) ResumeSandbox(ctx context.Context, request *fastpathv2.ResumeSa
 	}
 	klog.FromContext(ctx).Info("fastpath sandbox resume requested")
 	return &fastpathv2.ResumeSandboxResponse{Sandbox: sandboxInfoFromCRD(updated), Generation: updated.Generation}, nil
+}
+
+// resumeAlreadyAccepted re-reads the Sandbox from the API server (not the
+// RouteCache) and returns it when its desired state is no longer Paused, i.e.
+// this resume was already accepted. It applies the same fences as
+// patchSandboxState: the same UID, the reference's expected UID and the
+// request's expected generation. Any read error or failed fence returns nil,
+// and the caller keeps its refusal.
+func (s *Server) resumeAlreadyAccepted(ctx context.Context, sandbox *apiv1alpha2.Sandbox, request *fastpathv2.ResumeSandboxRequest) *apiv1alpha2.Sandbox {
+	var current apiv1alpha2.Sandbox
+	if err := s.K8sClient.Get(ctx, client.ObjectKeyFromObject(sandbox), &current); err != nil {
+		return nil
+	}
+	if current.UID != sandbox.UID || current.DeletionTimestamp != nil {
+		return nil
+	}
+	if checkReferenceUID(&current, request.Sandbox.ExpectedUid) != nil || checkExpectedGeneration(&current, request.ExpectedGeneration) != nil {
+		return nil
+	}
+	if current.Spec.State == apiv1alpha2.SandboxStatePaused {
+		return nil
+	}
+	return &current
 }
 
 func grpcResumeAffinityError(err error) error {
@@ -864,6 +906,68 @@ func applyPauseFenceAnnotation(current *apiv1alpha2.Sandbox, state apiv1alpha2.S
 	}
 	if current.Annotations != nil {
 		delete(current.Annotations, assignment.AnnotationPauseFence)
+	}
+	return nil
+}
+
+// resumeHasRoom refuses the resume of a released pause (runtime Paused, with
+// a checkpoint that is not Publishing) when no Fastlet in the Sandbox's Pool
+// can take it now. Such a resume would otherwise be accepted and leave the
+// Sandbox in Resuming (NoCandidate), retried with no time limit until room
+// frees up, or until the Sandbox expires and its checkpoint is dropped; the
+// caller would see success for a Sandbox that doesn't run. Refused, it stays
+// Paused and the caller gets RESOURCE_EXHAUSTED, as a create into a full
+// Pool does. A Publishing checkpoint is hard-pinned to its producing Fastlet
+// and is checked by CheckResumeAffinity instead.
+//
+// The check is the create path's registry-only candidate query
+// (FastPathCandidatesMatching + compatibleCandidates): the same Pool, the
+// Sandbox's own resources, the Fastlet revision (any compatible revision
+// under ResourceAware placement, via UseCompatibleFastlets) and the Registry's
+// eligibility filtering, evaluated against the prospective Running intent
+// (as CheckResumeAffinity does) and made before the intent is persisted,
+// with no Kubernetes IO beyond the Pool read. It can't reserve the room: a
+// resume that passes and then loses the room to another Sandbox still
+// waits, as before. If the check itself can't run (no Orchestrator or
+// Registry, no Pool, unresolvable resources), the resume goes through
+// unchanged, for the Controller to report as it does today.
+func (s *Server) resumeHasRoom(ctx context.Context, sandbox *apiv1alpha2.Sandbox) error {
+	logger := klog.FromContext(ctx)
+	orchestrator, err := s.orchestrator()
+	if err != nil {
+		logger.Info("fastpath sandbox resume room check skipped", "pool", sandbox.Spec.PoolRef, "err", err)
+		return nil
+	}
+	if orchestrator.Registry == nil {
+		// selectCandidates reports a missing Registry as ErrNoCandidate, which
+		// would read as "no room": skip the check instead.
+		logger.Info("fastpath sandbox resume room check skipped", "pool", sandbox.Spec.PoolRef, "err", "placement registry is not configured")
+		return nil
+	}
+	pool, err := s.getPool(ctx, sandbox.Namespace, sandbox.Spec.PoolRef)
+	if err != nil {
+		logger.Info("fastpath sandbox resume room check skipped", "pool", sandbox.Spec.PoolRef, "err", err)
+		return nil
+	}
+	resuming := sandbox.DeepCopy()
+	resuming.Spec.State = apiv1alpha2.SandboxStateRunning
+	parameters, err := fastPathRuntimeParameters(pool, resuming)
+	if err != nil {
+		logger.Info("fastpath sandbox resume room check skipped", "pool", sandbox.Spec.PoolRef, "err", err)
+		return nil
+	}
+	// As CreateSandbox and ResolveRuntime do: under ResourceAware placement any
+	// compatible Fastlet revision of the Pool counts, so a rollout that leaves
+	// room only on new-revision Fastlets doesn't refuse the resume.
+	orchestrator.UseCompatibleFastlets(&parameters, pool)
+	candidates, err := orchestrator.FastPathCandidatesMatching(resuming, string(resuming.UID), parameters, nil)
+	if err != nil && !errors.Is(err, orchestration.ErrNoCandidate) {
+		logger.Info("fastpath sandbox resume room check skipped", "pool", sandbox.Spec.PoolRef, "err", err)
+		return nil
+	}
+	if len(compatibleCandidates(candidates, parameters.FastletRevision)) == 0 {
+		logger.Info("fastpath sandbox resume refused: no Fastlet has room", "pool", sandbox.Spec.PoolRef)
+		return grpcResumeAffinityError(fmt.Errorf("no Fastlet in Pool %q has room to resume the Sandbox; it stays paused: %w", sandbox.Spec.PoolRef, orchestration.ErrNoCandidate))
 	}
 	return nil
 }

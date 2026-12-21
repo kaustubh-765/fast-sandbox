@@ -1429,6 +1429,184 @@ func TestResumeSandboxRequiresCheckpointAndFences(t *testing.T) {
 	require.Equal(t, apiv1alpha2.SandboxStateRunning, current.Spec.State)
 }
 
+// TestResumeSandboxRefusedWhenPoolHasNoRoom: resuming a released pause into
+// a Pool with no Fastlet that can take it is refused with RESOURCE_EXHAUSTED
+// and the Sandbox stays paused, instead of waiting in Resuming; once room is
+// back, the same resume is accepted.
+func TestResumeSandboxRefusedWhenPoolHasNoRoom(t *testing.T) {
+	server, k8sClient, registry, _ := newV2Server(t)
+	sandbox := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "paused-full", Namespace: "default", UID: types.UID("uid-paused-full")},
+		Spec:       apiv1alpha2.SandboxSpec{Image: "alpine:latest", PoolRef: "pool-a", State: apiv1alpha2.SandboxStatePaused},
+	}
+	require.NoError(t, k8sClient.Create(context.Background(), sandbox))
+	key := types.NamespacedName{Namespace: "default", Name: "paused-full"}
+	var current apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(context.Background(), key, &current))
+	current.Status.Runtime = apiv1alpha2.RuntimeStatus{State: apiv1alpha2.RuntimePaused, Checkpoint: &apiv1alpha2.CheckpointStatus{
+		CheckpointID: "ckpt-1", ManifestRef: "s3://bucket/publish/abc/manifest.json", ArtifactDigest: "deadbeef",
+	}}
+	require.NoError(t, k8sClient.Status().Update(context.Background(), &current))
+
+	candidates := registry.candidates
+	registry.candidates = nil
+	_, err := server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{Sandbox: expectedReference("paused-full", "default")})
+	require.Equal(t, codes.ResourceExhausted, status.Code(err))
+	require.NoError(t, k8sClient.Get(context.Background(), key, &current))
+	require.Equal(t, apiv1alpha2.SandboxStatePaused, current.Spec.State, "a refused resume leaves the Sandbox paused")
+
+	registry.candidates = candidates
+	response, err := server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{Sandbox: expectedReference("paused-full", "default")})
+	require.NoError(t, err)
+	require.Equal(t, fastpathv2.SandboxState_SANDBOX_STATE_RUNNING, response.Sandbox.State)
+	require.NoError(t, k8sClient.Get(context.Background(), key, &current))
+	require.Equal(t, apiv1alpha2.SandboxStateRunning, current.Spec.State)
+}
+
+// TestResumeSandboxCancellingAPauseNeedsNoRoom: before the pause is released
+// the Sandbox still holds its Fastlet, so resuming only cancels the pause and
+// is accepted even when no other Fastlet has room.
+func TestResumeSandboxCancellingAPauseNeedsNoRoom(t *testing.T) {
+	server, k8sClient, registry, _ := newV2Server(t)
+	sandbox := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "pausing-a", Namespace: "default", UID: types.UID("uid-pausing-a")},
+		Spec:       apiv1alpha2.SandboxSpec{Image: "alpine:latest", PoolRef: "pool-a", State: apiv1alpha2.SandboxStatePaused},
+	}
+	require.NoError(t, k8sClient.Create(context.Background(), sandbox))
+	var current apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "pausing-a"}, &current))
+	current.Status.Runtime = apiv1alpha2.RuntimeStatus{State: apiv1alpha2.RuntimePausing}
+	require.NoError(t, k8sClient.Status().Update(context.Background(), &current))
+
+	registry.candidates = nil
+	_, err := server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{Sandbox: expectedReference("pausing-a", "default")})
+	require.NoError(t, err)
+}
+
+// TestResumeSandboxRoomCheckThatCannotRunLetsResumeThrough: when the room
+// check cannot run (here the Sandbox's Pool is missing), the resume of a
+// released pause is accepted unchanged for the Controller to handle, as
+// before the check existed.
+func TestResumeSandboxRoomCheckThatCannotRunLetsResumeThrough(t *testing.T) {
+	server, k8sClient, registry, _ := newV2Server(t)
+	sandbox := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: "paused-no-pool", Namespace: "default", UID: types.UID("uid-paused-no-pool")},
+		Spec:       apiv1alpha2.SandboxSpec{Image: "alpine:latest", PoolRef: "pool-missing", State: apiv1alpha2.SandboxStatePaused},
+	}
+	require.NoError(t, k8sClient.Create(context.Background(), sandbox))
+	key := types.NamespacedName{Namespace: "default", Name: "paused-no-pool"}
+	var current apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(context.Background(), key, &current))
+	current.Status.Runtime = apiv1alpha2.RuntimeStatus{State: apiv1alpha2.RuntimePaused, Checkpoint: &apiv1alpha2.CheckpointStatus{
+		CheckpointID: "ckpt-1", ManifestRef: "s3://bucket/publish/abc/manifest.json", ArtifactDigest: "deadbeef",
+	}}
+	require.NoError(t, k8sClient.Status().Update(context.Background(), &current))
+
+	registry.candidates = nil
+	_, err := server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{Sandbox: expectedReference("paused-no-pool", "default")})
+	require.NoError(t, err)
+	require.NoError(t, k8sClient.Get(context.Background(), key, &current))
+	require.Equal(t, apiv1alpha2.SandboxStateRunning, current.Spec.State)
+}
+
+// pausedWithCheckpoint creates a Sandbox in Pool poolRef whose pause has been
+// released: runtime Paused with a published checkpoint.
+func pausedWithCheckpoint(t *testing.T, k8sClient client.Client, name, poolRef string) types.NamespacedName {
+	t.Helper()
+	sandbox := &apiv1alpha2.Sandbox{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", UID: types.UID("uid-" + name)},
+		Spec:       apiv1alpha2.SandboxSpec{Image: "alpine:latest", PoolRef: poolRef, State: apiv1alpha2.SandboxStatePaused},
+	}
+	require.NoError(t, k8sClient.Create(context.Background(), sandbox))
+	key := types.NamespacedName{Namespace: "default", Name: name}
+	var current apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(context.Background(), key, &current))
+	current.Status.Runtime = apiv1alpha2.RuntimeStatus{State: apiv1alpha2.RuntimePaused, Checkpoint: &apiv1alpha2.CheckpointStatus{
+		CheckpointID: "ckpt-1", ManifestRef: "s3://bucket/publish/abc/manifest.json", ArtifactDigest: "deadbeef",
+	}}
+	require.NoError(t, k8sClient.Status().Update(context.Background(), &current))
+	return key
+}
+
+// TestResumeSandboxRoomCheckCountsCompatibleFastletRevisions: during a
+// compatible ResourceAware rollout the Pool status can still name the old
+// serving revision while only a new-revision Fastlet has room. The room check
+// relaxes the revision the way CreateSandbox does, so the resume is accepted.
+func TestResumeSandboxRoomCheckCountsCompatibleFastletRevisions(t *testing.T) {
+	server, k8sClient, registry, _ := newV2Server(t)
+	var pool apiv1alpha2.SandboxPool
+	require.NoError(t, k8sClient.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "pool-a"}, &pool))
+	pool.Spec.SandboxResources = apiv1alpha2.NewResourceAwareSandboxResourceProfile(
+		resource.MustParse("2"), resource.MustParse("5Gi"), resource.MustParse("8"), resource.MustParse("1.25"), 128,
+	)
+	pool.UID = "pool-uid"
+	pool.Status.FastletRevision = "old-revision"
+	require.NoError(t, k8sClient.Update(t.Context(), &pool))
+
+	candidate := testCandidate("fastlet-new", "pod-new", "10.0.0.7")
+	candidate.PoolUID = string(pool.UID)
+	candidate.ResourceProfileHash = pool.Spec.SandboxResources.Hash()
+	candidate.FastletRevision, candidate.RuntimeProfileHash, candidate.InfraRevision = "new-revision", "new-runtime", "new-infra"
+	registry.candidates = []placement.FastletInfo{candidate}
+	registry.fastlets[candidate.ID] = candidate
+
+	key := pausedWithCheckpoint(t, k8sClient, "paused-rollout", "pool-a")
+	_, err := server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{Sandbox: expectedReference("paused-rollout", "default")})
+	require.NoError(t, err)
+	var current apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(context.Background(), key, &current))
+	require.Equal(t, apiv1alpha2.SandboxStateRunning, current.Spec.State)
+	registry.mu.Lock()
+	requests := append([]placement.CandidateRequest(nil), registry.requests...)
+	registry.mu.Unlock()
+	require.NotEmpty(t, requests)
+	require.Empty(t, requests[len(requests)-1].FastletRevision, "the room check accepts any compatible Fastlet revision")
+}
+
+// TestResumeSandboxRoomCheckWithoutRegistryLetsResumeThrough: an Orchestrator
+// without a placement Registry can't run the check, so the resume is
+// accepted, like the missing-Orchestrator and missing-Pool cases.
+func TestResumeSandboxRoomCheckWithoutRegistryLetsResumeThrough(t *testing.T) {
+	server, k8sClient, _, _ := newV2Server(t)
+	server.Orchestrator.Registry = nil
+	key := pausedWithCheckpoint(t, k8sClient, "paused-no-registry", "pool-a")
+	_, err := server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{Sandbox: expectedReference("paused-no-registry", "default")})
+	require.NoError(t, err)
+	var current apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(context.Background(), key, &current))
+	require.Equal(t, apiv1alpha2.SandboxStateRunning, current.Spec.State)
+}
+
+// TestResumeSandboxReplayWithStaleCacheIsIdempotent: a replay of an accepted
+// resume can still read Paused from the informer-backed RouteCache. When the
+// Pool has meanwhile filled up, the room check would refuse it; the
+// authoritative re-read sees the Sandbox already Running and the replay
+// succeeds, as it did before the room check existed. A Sandbox that is still
+// Paused on the API server keeps the refusal.
+func TestResumeSandboxReplayWithStaleCacheIsIdempotent(t *testing.T) {
+	server, k8sClient, registry, _ := newV2Server(t)
+	key := pausedWithCheckpoint(t, k8sClient, "paused-replay", "pool-a")
+	var stale apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(context.Background(), key, &stale))
+	stale.ResourceVersion = ""
+	server.RouteCache = fake.NewClientBuilder().WithScheme(k8sClient.Scheme()).WithObjects(&stale).Build()
+	registry.candidates = nil
+
+	// Still Paused on the API server too: refused.
+	_, err := server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{Sandbox: expectedReference("paused-replay", "default")})
+	require.Equal(t, codes.ResourceExhausted, status.Code(err))
+
+	// The first resume was accepted: the API server says Running, the cache still says Paused.
+	var current apiv1alpha2.Sandbox
+	require.NoError(t, k8sClient.Get(context.Background(), key, &current))
+	current.Spec.State = apiv1alpha2.SandboxStateRunning
+	require.NoError(t, k8sClient.Update(context.Background(), &current))
+
+	response, err := server.ResumeSandbox(context.Background(), &fastpathv2.ResumeSandboxRequest{Sandbox: expectedReference("paused-replay", "default")})
+	require.NoError(t, err, "a replay of an accepted resume is idempotent even when the Pool is full")
+	require.Equal(t, current.Generation, response.Generation)
+}
+
 func TestFastPathPersistsCleanupFinalizerBeforeRuntimeCreate(t *testing.T) {
 	server, k8sClient, _, fastlet := newV2Server(t)
 	fastlet.beforeCreate = func(request *fastletapi.CreateSandboxRequest) {
