@@ -29,6 +29,8 @@ import (
 // bytes route through it, falling back to direct header-signed S3.
 type Client struct {
 	s3 *s3Client
+	// publish tunes how PublishImage uploads a staged set (publish_upload.go).
+	publish PublishTransfer
 	// peer is the P2P peer gateway; nil keeps pulls on the direct path.
 	peer *peerGateway
 }
@@ -58,7 +60,7 @@ func NewClient(storeRoot string, credential registryconfig.Credential, options .
 	if err != nil {
 		return nil, err
 	}
-	client := &Client{s3: s3}
+	client := &Client{s3: s3, publish: config.publish}
 	if config.peerBase != "" {
 		httpClient := config.httpClient
 		if httpClient == nil {
@@ -82,6 +84,7 @@ type optionsConfig struct {
 	httpClient      *http.Client
 	peerBase        string
 	peerRoutePrefix string
+	publish         PublishTransfer
 }
 
 // WithRegion overrides the SigV4 signing region (default us-east-1).
@@ -93,6 +96,13 @@ func WithRegion(region string) Option {
 // is used.
 func WithEndpoint(endpoint string) Option {
 	return func(config *optionsConfig) { config.endpoint = endpoint }
+}
+
+// WithPublishTransfer tunes the upload of a published set: how many files
+// go up at once and when a large file is split into a parallel multipart
+// upload. The zero value keeps one whole-file PUT at a time.
+func WithPublishTransfer(transfer PublishTransfer) Option {
+	return func(config *optionsConfig) { config.publish = transfer }
 }
 
 // WithHTTPClient replaces the default HTTP client (5-minute request
