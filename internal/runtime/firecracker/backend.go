@@ -665,9 +665,18 @@ type firecrackerBackendServices struct {
 	agentClient     AgentClient
 	imageUseCount   map[string]int64
 	imageDeliveries map[string]*imageDelivery
-	gcStop          chan struct{}
-	gcTrigger       chan struct{}
-	gcDone          chan struct{}
+	// pinnedImages (warm images) and recentImages (last pull/boot/delivery)
+	// are published node-wide so other Fastlets' GC keeps them (pins.go).
+	pinnedImages map[string]struct{}
+	recentImages map[string]time.Time
+	// pinSignature/pinPublishedAt suppress redundant pin-file rewrites;
+	// pinsClosed stops publishing after Close.
+	pinSignature   string
+	pinPublishedAt time.Time
+	pinsClosed     bool
+	gcStop         chan struct{}
+	gcTrigger      chan struct{}
+	gcDone         chan struct{}
 }
 
 func newFirecrackerBackendServices(cfg BackendConfig, fcCfg runtimecatalog.FirecrackerConfig, ociRoot string) *firecrackerBackendServices {
@@ -754,6 +763,7 @@ func (s *firecrackerBackendServices) stopGC() {
 	s.gcStop = nil
 	s.gcTrigger = nil
 	s.gcDone = nil
+	s.removeImagePinsLocked()
 	s.agentClient = nil
 	s.mu.Unlock()
 
@@ -787,6 +797,7 @@ func (s *firecrackerBackendServices) touchImage(image string) {
 		s.imageUseCount[imageKey(image)]++
 	}
 	s.mu.Unlock()
+	s.noteImageUse(image)
 }
 
 func (s *firecrackerBackendServices) gcImageCache() {
@@ -796,8 +807,17 @@ func (s *firecrackerBackendServices) gcImageCache() {
 	for digest, uses := range s.imageUseCount {
 		useCount[digest] = uses
 	}
+	interval := s.imageGCInterval
 	s.mu.RUnlock()
-	removed, err := garbageCollectImages(s.config.StateRoot, s.imageCacheLimitBytes, useCount)
+	// Refresh this Fastlet's pins first, then honour every Fastlet's pins:
+	// the cache is shared by all Pools on the node.
+	s.publishImagePins(false)
+	pinned, err := loadNodeImagePins(s.config.StateRoot, time.Now(), imagePinTTL(interval))
+	if err != nil {
+		klog.V(2).InfoS("firecracker image cache GC skipped: node pins unreadable", "err", err)
+		return
+	}
+	removed, err := garbageCollectImages(s.config.StateRoot, s.imageCacheLimitBytes, useCount, pinned)
 	if err != nil {
 		klog.V(2).InfoS("firecracker image cache GC skipped", "err", err)
 		return
@@ -905,6 +925,9 @@ func (s *firecrackerBackendServices) PullImage(ctx context.Context, image string
 	if strings.HasPrefix(image, ocitemplate.Prefix) {
 		return prewarmOCIWith(ctx, s.config.StateRoot, s.ociRoot, s.config.VMMDir, s.config.BinaryPath, image, s.registryProvider, s.runFSBVM)
 	}
+	// PullImage is the warm-image path: keep the image pinned node-wide for
+	// as long as this Fastlet runs, including while it is being pulled.
+	s.pinImage(image)
 	client, err := s.agentClientOrNil()
 	if err == nil && client != nil {
 		if _, err := client.PinImage(ctx, s.warmPullRequestID(image), image); err != nil {
@@ -1032,6 +1055,10 @@ func (s *firecrackerBackendServices) runDeliveryAttempt(reference string, requir
 	}
 	attemptCtx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
+	// Pin the reference node-wide while it is being pulled, so another
+	// Fastlet's GC cannot remove the partially written cache entry.
+	s.noteImageUse(reference)
+	s.publishImagePins(true)
 	err := pin(attemptCtx)
 	if err == nil {
 		if resolveErr := verifyDeliveredImage(s.config.StateRoot, reference, requireCommit); resolveErr != nil {
