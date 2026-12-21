@@ -664,11 +664,11 @@ type firecrackerBackendServices struct {
 func newFirecrackerBackendServices(cfg BackendConfig, fcCfg runtimecatalog.FirecrackerConfig, ociRoot string) *firecrackerBackendServices {
 	gcInterval := cfg.ImageGCInterval
 	if gcInterval <= 0 {
-		gcInterval = defaultImageGCInterval
+		gcInterval = imageGCInterval()
 	}
 	cacheLimit := cfg.ImageCacheLimitBytes
 	if cacheLimit <= 0 {
-		cacheLimit = defaultImageCacheLimitBytes
+		cacheLimit = imageCacheLimitBytes()
 	}
 	statFn := cfg.Stat
 	if statFn == nil {
