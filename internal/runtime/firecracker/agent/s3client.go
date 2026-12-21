@@ -110,7 +110,7 @@ func newS3Client(storeRoot string, credential registryconfig.Credential, httpCli
 		region = defaultS3Region
 	}
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: defaultS3RequestTimeout}
+		httpClient = &http.Client{Timeout: defaultS3RequestTimeout, Transport: newStoreTransport()}
 	}
 	// PUTs stream multi-GiB artifacts: the client-wide GET timeout would cut
 	// legitimate uploads mid-body. The publish client shares the transport
@@ -123,6 +123,29 @@ func newS3Client(storeRoot string, credential registryconfig.Credential, httpCli
 		retryDelay: 2 * time.Second,
 	}
 	return client, nil
+}
+
+// storeConnsPerHost sizes the idle connection pool of the store transport.
+// Every request goes to the one store endpoint; net/http's default of 2
+// idle connections per host redials for almost every request once
+// transfers run in parallel (pulls of several sets, a publish next to them).
+const storeConnsPerHost = 64
+
+// storeIdleConnTimeout drops pooled connections before typical server and
+// NAT idle limits (RGW, conntrack). net/http's 90 s default can outlive
+// them: a request written onto a connection the far side already forgot
+// hangs until it times out, and a streamed multi-GiB PUT has no request
+// timeout at all.
+const storeIdleConnTimeout = 30 * time.Second
+
+// newStoreTransport clones the default transport with a pool sized for
+// parallel transfers against one store endpoint.
+func newStoreTransport() *http.Transport {
+	transport := http.DefaultTransport.(*http.Transport).Clone() //nolint:forcetypeassert // net/http's default transport
+	transport.MaxIdleConns = storeConnsPerHost
+	transport.MaxIdleConnsPerHost = storeConnsPerHost
+	transport.IdleConnTimeout = storeIdleConnTimeout
+	return transport
 }
 
 // writable reports whether a write credential is configured.
